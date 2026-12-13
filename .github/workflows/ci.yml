@@ -9,41 +9,125 @@ permissions:
   contents: read
 
 jobs:
+  # Local copy of vvedantb/packages ci-app.yml, so the Playwright browser can be cached
+  # (the shared reusable workflow cannot host actions/cache for this repo). To revert, restore
+  # the job as `uses: vvedantb/packages/.github/workflows/ci-app.yml@main`.
   test:
-    uses: vvedantb/packages/.github/workflows/ci-app.yml@main
-    with:
-      package_manager: npm
-      runs_on: ubuntu-latest
-      env: |
-        CI=1
-      # parallel runs every command and fails at the end if any failed, so it needs keep_going: true.
-      # A failing command still fails the Check job. Typecheck needs the package build, so those two share a line.
-      keep_going: true
-      parallel: true
-      max_parallel: 2
-      fetch_depth: 0
-      affected_tests: true
-      full_run_paths: |
-        ^scripts/
-        ^examples/
-        ^e2e/
-      commands: |
-        npm run lint:tests
-        npm run lint
-        npm run build -w @vvedantb/redline && npm run typecheck
-        npm test -w @vvedantb/redline -- ${VV_TEST_CHANGED:+$VV_TEST_CHANGED --passWithNoTests}
-      # The runner image apt sources fail "playwright install --with-deps" (PPA label change, 20 November 2026),
-      # so the browser installs here without it. One build of the package, then the Playwright suite, both compare checks and the
-      # demo and landing builds, two at a time. See scripts/ci-e2e.mjs.
-      e2e_command: |
-        npx playwright install chromium
-        node scripts/ci-e2e.mjs
-      failure_artifact_paths: |
-        playwright-report/
-        test-results/
+    name: Check
+    runs-on: ubuntu-latest
+    env:
+      CI: '1'
+      HUSKY: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Affected unit tests on pull requests only. The run is narrowed only when every change is an
+      # added or modified package source file. Deletes, renames, and any other path (config, lock,
+      # workflows, scripts, examples, e2e, tests) force the full run.
+      - name: Choose unit test scope
+        if: github.event_name == 'pull_request'
+        run: |
+          base="origin/$GITHUB_BASE_REF"
+          full=0
+          # Make sure the base ref exists, then compute the diff. If either fails, run everything.
+          if ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+            git fetch --no-tags --filter=blob:none origin "+refs/heads/$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF" || full=1
+          fi
+          if [ "$full" = 0 ]; then
+            changes=$(git diff --name-status --no-renames "$base"...HEAD) || full=1
+          fi
+          if [ "$full" = 0 ]; then
+            while IFS=$'\t' read -r status path; do
+              [ -z "$status" ] && continue
+              case "$status" in M|A) ;; *) full=1; break ;; esac
+              case "$path" in
+                packages/*/src/*.ts|packages/*/src/*.tsx) ;;
+                *) full=1; break ;;
+              esac
+            done <<< "$changes"
+          fi
+          if [ "$full" = 0 ]; then
+            echo "VV_TEST_CHANGED=--changed=$base" >> "$GITHUB_ENV"
+          else
+            echo "Full unit test run"
+          fi
+      # Runs every command, at most two at a time, and fails at the end if any failed.
+      # Each command prints its output in a group when it ends, then its duration and ok/FAILED.
+      # Typecheck needs the package build, so those two share a line.
+      - name: Checks
+        run: |
+          cmds=(
+            'npm run lint:tests'
+            'npm run lint'
+            'npm run build -w @vvedantb/redline && npm run typecheck'
+            'npm test -w @vvedantb/redline -- ${VV_TEST_CHANGED:+$VV_TEST_CHANGED --passWithNoTests}'
+          )
+          dir=$(mktemp -d)
+          run_one() {
+            local i=$1 cmd=$2 start=$SECONDS rc=0
+            bash -c "$cmd" > "$dir/$i.log" 2>&1 || rc=$?
+            {
+              flock 9
+              echo "::group::$cmd"
+              cat "$dir/$i.log"
+              echo "::endgroup::"
+              if [ "$rc" = 0 ]; then
+                echo "[Checks] $cmd - $((SECONDS - start))s - ok"
+              else
+                echo "[Checks] $cmd - $((SECONDS - start))s - FAILED (exit $rc)"
+                echo "::error::Failed: $cmd"
+              fi
+            } 9> "$dir/lock"
+            return "$rc"
+          }
+          max=2
+          inflight=0
+          failed=0
+          for i in "${!cmds[@]}"; do
+            if [ "$inflight" -ge "$max" ]; then
+              wait -n || failed=1
+              inflight=$((inflight - 1))
+            fi
+            run_one "$i" "${cmds[$i]}" &
+            inflight=$((inflight + 1))
+          done
+          while [ "$inflight" -gt 0 ]; do
+            wait -n || failed=1
+            inflight=$((inflight - 1))
+          done
+          exit "$failed"
+      - name: Resolve Playwright version
+        id: pw
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
+      # No --with-deps: the runner image apt sources fail it (PPA label change, 20 November 2026).
+      # On a cache hit this only confirms the browser is present.
+      - run: npx playwright install chromium
+      - name: Verify Chromium launches
+        run: node --input-type=module -e "import { chromium } from '@playwright/test'; const b = await chromium.launch(); await b.close(); console.log('Chromium ok')"
+      # Reuses the package build from Checks, then runs the Playwright suite, both compare checks and
+      # the demo and landing builds, two at a time. See scripts/ci-e2e.mjs.
+      - run: node scripts/ci-e2e.mjs
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-artifacts
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
 
-  # The reusable workflow uploads artifacts only on failure. The PR diff report
-  # is uploaded on every run, so this step stays local.
+  # The PR diff report is uploaded on every run, so this job stays local.
   pr-diff:
     runs-on: ubuntu-latest
     env:

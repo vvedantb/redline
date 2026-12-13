@@ -1,13 +1,17 @@
-// CI end-to-end step. Builds @vvedantb/redline once, then runs the four independent checks, two
-// at a time to suit a 4 vCPU runner: the Playwright suite, the Next and Vite compare checks, and the demo and
-// landing builds. Each check keeps its own output, printed in a group when it ends. Every
-// check runs to the end, nothing is retried or skipped, and the exit code is 1 if any failed.
+// CI end-to-end step. Reuses the @vvedantb/redline build that the Checks step already made in the same
+// job (packages/redline/dist) and builds it only when dist is missing, as in a fresh local checkout.
+// Then runs the four independent checks, two at a time to suit a 4 vCPU runner: the Playwright suite,
+// the Next and Vite compare checks, and the demo and landing builds. Each check keeps its own output,
+// printed in a group when it ends. Every check runs to the end, nothing is retried or skipped, and the
+// exit code is 1 if any failed.
 //
 // The same commands used to run one after another as `npm run test:e2e`, `npm run test:compare`
-// and `npm run build`, each of which also rebuilt the package.
+// and `npm run build`, each of which also rebuilt the package. A stale local dist is not rebuilt here:
+// run `npm run build -w @vvedantb/redline` first after changing the package source.
 //
 //   node scripts/ci-e2e.mjs
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 
 function run(command) {
   const started = Date.now();
@@ -29,9 +33,13 @@ function report(result) {
   if (result.code !== 0) console.info(`::error::Failed: ${result.command}`);
 }
 
-const build = await run('npm run build -w @vvedantb/redline');
-report(build);
-if (build.code !== 0) process.exit(1);
+if (existsSync('packages/redline/dist/index.js')) {
+  console.info('[End-to-end] Using the existing @vvedantb/redline build');
+} else {
+  const build = await run('npm run build -w @vvedantb/redline');
+  report(build);
+  if (build.code !== 0) process.exit(1);
+}
 
 const checks = ['npx playwright test', 'node scripts/compare-e2e.mjs next', 'node scripts/compare-e2e.mjs vite', 'npm run build -w redline-demo && npm run build -w redline-landing'];
 // Small pool: at most MAX_CONCURRENT checks run at once.
